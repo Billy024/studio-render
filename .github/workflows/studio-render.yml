@@ -1,0 +1,83 @@
+# Renders queued episodes from a private source repository. Runs every 15 minutes (or by hand) and does nothing
+# unless the source changed. Privacy: the source is fetched with a read-only deploy key (secret), all tool output
+# goes to a file on the runner that is never published, only neutral progress lines reach this log, and nothing is
+# uploaded as an artifact. Results go straight to the owner's admin, authenticated by this run's GitHub OIDC token.
+name: Studio render
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: studio-render
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      STUDIO_WORKERS: "4"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - name: Fetch source
+        id: src
+        env:
+          KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          REPO: ${{ secrets.SOURCE_REPO }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/src && chmod 600 ~/.ssh/src
+          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i $HOME/.ssh/src -o IdentitiesOnly=yes" git clone -q --filter=blob:none "git@github.com:$REPO.git" src >/dev/null 2>&1 || { echo "could not fetch the source"; exit 1; }
+          rm -f ~/.ssh/src
+          # cache key: hash of source commit + date, so an unchanged source is re-checked at most once a day
+          echo "key=seen-$(printf '%s-%s' "$(git -C src rev-parse HEAD)" "$(date -u +%F)" | sha256sum | cut -c1-24)" >> "$GITHUB_OUTPUT"
+
+      - name: Skip if already checked
+        id: seen
+        uses: actions/cache/restore@v4
+        with:
+          path: .seen
+          key: ${{ steps.src.outputs.key }}
+          lookup-only: true
+
+      - name: Plan
+        id: plan
+        if: steps.seen.outputs.cache-hit != 'true'
+        run: python3 src/studio/tools/ci.py plan "$RUNNER_TEMP/plan.json" 3>&1 >>"$RUNNER_TEMP/private.log" 2>&1
+
+      - name: Set up Python
+        if: steps.plan.outputs.count > 0
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install tools
+        if: steps.plan.outputs.count > 0
+        run: |
+          {
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+            pip install -r src/studio/tools/requirements.txt
+            google-chrome --version || npx -y playwright@1.66.1 install --with-deps chromium
+          } >>"$RUNNER_TEMP/private.log" 2>&1
+
+      - name: Render
+        if: steps.plan.outputs.count > 0
+        run: python src/studio/tools/ci.py render "$RUNNER_TEMP/plan.json" 3>&1 >>"$RUNNER_TEMP/private.log" 2>&1
+
+      - name: Remember this source commit
+        if: steps.plan.outcome == 'success' && steps.plan.outputs.count == '0'
+        run: mkdir -p .seen && touch .seen/ok
+
+      - name: Save
+        if: steps.plan.outcome == 'success' && steps.plan.outputs.count == '0'
+        uses: actions/cache/save@v4
+        with:
+          path: .seen
+          key: ${{ steps.src.outputs.key }}
